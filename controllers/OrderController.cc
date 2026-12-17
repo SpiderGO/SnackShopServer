@@ -1,4 +1,5 @@
 #include "OrderController.h"
+#include "CustomerAuthController.h"
 
 #include <sqlite3.h>
 
@@ -60,6 +61,7 @@ HttpResponsePtr makeJsonResponse(
 ) {
     auto resp = HttpResponse::newHttpJsonResponse(body);
     resp->setStatusCode(statusCode);
+    resp->addHeader("Cache-Control", "no-store");
     return resp;
 }
 
@@ -219,6 +221,10 @@ void OrderController::createOrder(
     const HttpRequestPtr& req,
     std::function<void(const HttpResponsePtr&)>&& callback)
 {
+    const auto customerId = requireCustomerId(req, callback);
+    if (customerId.empty()) {
+        return;
+    }
     auto json = req->getJsonObject();
 
     if (!json || !json->isMember("items") || !(*json)["items"].isArray()) {
@@ -234,24 +240,6 @@ void OrderController::createOrder(
     if (items.empty()) {
         callback(makeJsonResponse(
             makeErrorResponse("order items cannot be empty"),
-            k400BadRequest
-        ));
-        return;
-    }
-
-    if (!json->isMember("customerId") || !(*json)["customerId"].isString()) {
-        callback(makeJsonResponse(
-            makeErrorResponse("customerId is required"),
-            k400BadRequest
-        ));
-        return;
-    }
-
-    std::string customerId = (*json)["customerId"].asString();
-
-    if (customerId.empty()) {
-        callback(makeJsonResponse(
-            makeErrorResponse("customerId cannot be empty"),
             k400BadRequest
         ));
         return;
@@ -614,13 +602,8 @@ void OrderController::listOrders(
     const HttpRequestPtr& req,
     std::function<void(const HttpResponsePtr&)>&& callback)
 {
-    std::string customerId = req->getParameter("customerId");
-
+    const auto customerId = requireCustomerId(req, callback);
     if (customerId.empty()) {
-        callback(makeJsonResponse(
-            makeErrorResponse("customerId is required"),
-            k400BadRequest
-        ));
         return;
     }
 
@@ -948,23 +931,8 @@ void OrderController::cancelOrder(
     std::function<void(const HttpResponsePtr&)>&& callback,
     int orderId)
 {
-    auto json = req->getJsonObject();
-
-    if (!json || !json->isMember("customerId") || !(*json)["customerId"].isString()) {
-        callback(makeJsonResponse(
-            makeErrorResponse("customerId is required"),
-            k400BadRequest
-        ));
-        return;
-    }
-
-    std::string customerId = (*json)["customerId"].asString();
-
+    const auto customerId = requireCustomerId(req, callback);
     if (customerId.empty()) {
-        callback(makeJsonResponse(
-            makeErrorResponse("customerId cannot be empty"),
-            k400BadRequest
-        ));
         return;
     }
 

@@ -21,6 +21,13 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 add_executable(${PROJECT_NAME} main.cc)
 
+# Internal overrides for the isolated authorization integration test.
+if(DEFINED SNACKSHOP_TEST_WECHAT_ORIGIN)
+    target_compile_definitions(${PROJECT_NAME} PRIVATE
+        SNACKSHOP_TEST_WECHAT_ORIGIN="${SNACKSHOP_TEST_WECHAT_ORIGIN}"
+        SNACKSHOP_TEST_HTTP_PORT=${SNACKSHOP_TEST_HTTP_PORT})
+endif()
+
 # ##############################################################################
 # If you include the drogon source code locally in your project, use this method
 # to add drogon 
@@ -30,6 +37,7 @@ add_executable(${PROJECT_NAME} main.cc)
 # and comment out the following lines
 find_package(Drogon CONFIG REQUIRED)
 find_package(SQLite3 REQUIRED)
+find_package(OpenSSL REQUIRED)
 
 target_include_directories(${PROJECT_NAME}
     PRIVATE
@@ -40,6 +48,7 @@ target_link_libraries(${PROJECT_NAME}
     PRIVATE
     Drogon::Drogon
     sqlite3
+    OpenSSL::Crypto
 )
 
 
