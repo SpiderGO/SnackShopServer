@@ -19,6 +19,10 @@ public:
         "/api/merchant/logout",
         Post);
 
+    ADD_METHOD_TO(MerchantAuthController::listStaff, "/api/merchant/staff", Get);
+    ADD_METHOD_TO(MerchantAuthController::createStaff, "/api/merchant/staff", Post);
+    ADD_METHOD_TO(MerchantAuthController::setStaffEnabled, "/api/merchant/staff/{1}/enabled", Patch);
+
     METHOD_LIST_END
 
     void login(
@@ -28,4 +32,11 @@ public:
     void logout(
         const HttpRequestPtr& req,
         std::function<void(const HttpResponsePtr&)>&& callback);
+
+    void listStaff(const HttpRequestPtr& req,
+                   std::function<void(const HttpResponsePtr&)>&& callback);
+    void createStaff(const HttpRequestPtr& req,
+                     std::function<void(const HttpResponsePtr&)>&& callback);
+    void setStaffEnabled(const HttpRequestPtr& req,
+                         std::function<void(const HttpResponsePtr&)>&& callback, int id);
 };

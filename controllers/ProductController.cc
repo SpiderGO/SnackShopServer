@@ -1,4 +1,5 @@
 #include "ProductController.h"
+#include "MerchantAccess.h"
 
 #include <sqlite3.h>
 
@@ -60,64 +61,6 @@ std::string getTextColumn(sqlite3_stmt* stmt, int index) {
     return reinterpret_cast<const char*>(text);
 }
 
-bool isMerchantAuthorized(const HttpRequestPtr& req) {
-    std::string auth = req->getHeader("Authorization");
-    const std::string prefix = "Bearer ";
-
-    if (auth.rfind(prefix, 0) != 0) {
-        return false;
-    }
-
-    std::string token = auth.substr(prefix.size());
-
-    if (token.empty()) {
-        return false;
-    }
-
-    sqlite3* db = nullptr;
-
-    if (!openDatabase(&db)) {
-        return false;
-    }
-
-    const char* sql =
-        "SELECT id "
-        "FROM merchant_sessions "
-        "WHERE token = ? "
-        "AND enabled = 1 "
-        "AND expires_at > datetime('now', 'localtime') "
-        "LIMIT 1;";
-
-    sqlite3_stmt* stmt = nullptr;
-    int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr);
-
-    if (rc != SQLITE_OK) {
-        sqlite3_close(db);
-        return false;
-    }
-
-    sqlite3_bind_text(stmt, 1, token.c_str(), -1, SQLITE_TRANSIENT);
-
-    rc = sqlite3_step(stmt);
-
-    bool authorized = (rc == SQLITE_ROW);
-
-    sqlite3_finalize(stmt);
-    sqlite3_close(db);
-
-    return authorized;
-}
-
-HttpResponsePtr makeUnauthorizedResponse() {
-    Json::Value result;
-    result["code"] = 1;
-    result["message"] = "unauthorized";
-    result["data"] = Json::objectValue;
-
-    auto resp = HttpResponse::newHttpJsonResponse(result);
-    resp->setStatusCode(k401Unauthorized);
-    return resp;
-}
 
 Json::Value queryProductVariants(sqlite3* db, int productId, bool onlyEnabled) {
     Json::Value variants(Json::arrayValue);
@@ -263,10 +206,8 @@ void ProductController::updateStock(
     std::function<void(const HttpResponsePtr&)>&& callback,
     int productId)
 {
-    if (!isMerchantAuthorized(req)) {
-        callback(makeUnauthorizedResponse());
-        return;
-    }
+    const auto actor = requireMerchant(req, callback, true);
+    if (!actor) return;
 
     auto json = req->getJsonObject();
 
@@ -298,6 +239,12 @@ void ProductController::updateStock(
         );
         resp->setStatusCode(k500InternalServerError);
         callback(resp);
+        return;
+    }
+
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr) != SQLITE_OK) {
+        sqlite3_close(db);
+        callback(makeJsonResponse(makeErrorResponse("inventory update unavailable"), k503ServiceUnavailable));
         return;
     }
 
@@ -342,6 +289,12 @@ void ProductController::updateStock(
     sqlite3_finalize(stmt);
 
     int changedRows = sqlite3_changes(db);
+    if (changedRows != 0 && (!auditMerchantAction(db, actor, "product.stock", productId, std::to_string(stock)) ||
+        sqlite3_exec(db, "COMMIT;", nullptr, nullptr, nullptr) != SQLITE_OK)) {
+        sqlite3_close(db);
+        callback(makeJsonResponse(makeErrorResponse("failed to record inventory change"), k500InternalServerError));
+        return;
+    }
     sqlite3_close(db);
 
     if (changedRows == 0) {
@@ -370,10 +323,8 @@ void ProductController::createProduct(
     const HttpRequestPtr& req,
     std::function<void(const HttpResponsePtr&)>&& callback)
 {
-    if (!isMerchantAuthorized(req)) {
-        callback(makeUnauthorizedResponse());
-        return;
-    }
+    const auto actor = requireMerchant(req, callback, true);
+    if (!actor) return;
 
     auto json = req->getJsonObject();
 
@@ -412,6 +363,12 @@ void ProductController::createProduct(
         );
         resp->setStatusCode(k500InternalServerError);
         callback(resp);
+        return;
+    }
+
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr) != SQLITE_OK) {
+        sqlite3_close(db);
+        callback(makeJsonResponse(makeErrorResponse("inventory update unavailable"), k503ServiceUnavailable));
         return;
     }
 
@@ -457,6 +414,12 @@ void ProductController::createProduct(
     sqlite3_finalize(stmt);
 
     long long productId = sqlite3_last_insert_rowid(db);
+    if ((!auditMerchantAction(db, actor, "product.create", productId, std::to_string(stock)) ||
+        sqlite3_exec(db, "COMMIT;", nullptr, nullptr, nullptr) != SQLITE_OK)) {
+        sqlite3_close(db);
+        callback(makeJsonResponse(makeErrorResponse("failed to record inventory change"), k500InternalServerError));
+        return;
+    }
     sqlite3_close(db);
 
     Json::Value data;
@@ -480,10 +443,7 @@ void ProductController::listAllProductsForMerchant(
     const HttpRequestPtr& req,
     std::function<void(const HttpResponsePtr&)>&& callback)
 {
-    if (!isMerchantAuthorized(req)) {
-        callback(makeUnauthorizedResponse());
-        return;
-    }
+    if (!requireMerchant(req, callback, true)) return;
 
     (void)req;
 
@@ -565,10 +525,7 @@ void ProductController::updateEnabled(
     std::function<void(const HttpResponsePtr&)>&& callback,
     int productId)
 {
-    if (!isMerchantAuthorized(req)) {
-        callback(makeUnauthorizedResponse());
-        return;
-    }
+    if (!requireMerchant(req, callback, true)) return;
 
     auto json = req->getJsonObject();
 
@@ -664,10 +621,7 @@ void ProductController::updateProduct(
     std::function<void(const HttpResponsePtr&)>&& callback,
     int productId)
 {
-    if (!isMerchantAuthorized(req)) {
-        callback(makeUnauthorizedResponse());
-        return;
-    }
+    if (!requireMerchant(req, callback, true)) return;
 
     auto json = req->getJsonObject();
 
@@ -789,10 +743,8 @@ void ProductController::createVariant(
     std::function<void(const HttpResponsePtr&)>&& callback,
     int productId)
 {
-    if (!isMerchantAuthorized(req)) {
-        callback(makeUnauthorizedResponse());
-        return;
-    }
+    const auto actor = requireMerchant(req, callback, true);
+    if (!actor) return;
 
     if (productId <= 0) {
         callback(makeJsonResponse(
@@ -864,6 +816,12 @@ void ProductController::createVariant(
             makeErrorResponse("failed to open database"),
             k500InternalServerError
         ));
+        return;
+    }
+
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr) != SQLITE_OK) {
+        sqlite3_close(db);
+        callback(makeJsonResponse(makeErrorResponse("inventory update unavailable"), k503ServiceUnavailable));
         return;
     }
 
@@ -947,6 +905,12 @@ void ProductController::createVariant(
     long long variantId = sqlite3_last_insert_rowid(db);
 
     sqlite3_finalize(stmt);
+    if ((!auditMerchantAction(db, actor, "variant.create", variantId, std::to_string(stock)) ||
+        sqlite3_exec(db, "COMMIT;", nullptr, nullptr, nullptr) != SQLITE_OK)) {
+        sqlite3_close(db);
+        callback(makeJsonResponse(makeErrorResponse("failed to record inventory change"), k500InternalServerError));
+        return;
+    }
     sqlite3_close(db);
 
     Json::Value data;
@@ -972,10 +936,8 @@ void ProductController::updateVariant(
     std::function<void(const HttpResponsePtr&)>&& callback,
     int variantId)
 {
-    if (!isMerchantAuthorized(req)) {
-        callback(makeUnauthorizedResponse());
-        return;
-    }
+    const auto actor = requireMerchant(req, callback, true);
+    if (!actor) return;
 
     if (variantId <= 0) {
         callback(makeJsonResponse(
@@ -1050,6 +1012,12 @@ void ProductController::updateVariant(
         return;
     }
 
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr) != SQLITE_OK) {
+        sqlite3_close(db);
+        callback(makeJsonResponse(makeErrorResponse("inventory update unavailable"), k503ServiceUnavailable));
+        return;
+    }
+
     const char* sql =
         "UPDATE product_variants "
         "SET variant_name = ?, price = ?, stock = ?, unit = ?, image_url = ? "
@@ -1093,6 +1061,12 @@ void ProductController::updateVariant(
     sqlite3_finalize(stmt);
 
     int changedRows = sqlite3_changes(db);
+    if (changedRows != 0 && (!auditMerchantAction(db, actor, "variant.stock", variantId, std::to_string(stock)) ||
+        sqlite3_exec(db, "COMMIT;", nullptr, nullptr, nullptr) != SQLITE_OK)) {
+        sqlite3_close(db);
+        callback(makeJsonResponse(makeErrorResponse("failed to record inventory change"), k500InternalServerError));
+        return;
+    }
     sqlite3_close(db);
 
     if (changedRows == 0) {
@@ -1124,10 +1098,7 @@ void ProductController::updateVariantEnabled(
     std::function<void(const HttpResponsePtr&)>&& callback,
     int variantId)
 {
-    if (!isMerchantAuthorized(req)) {
-        callback(makeUnauthorizedResponse());
-        return;
-    }
+    if (!requireMerchant(req, callback, true)) return;
 
     if (variantId <= 0) {
         callback(makeJsonResponse(

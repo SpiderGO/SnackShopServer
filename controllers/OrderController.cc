@@ -1,4 +1,5 @@
 #include "OrderController.h"
+#include "MerchantAccess.h"
 #include "CustomerAuthController.h"
 
 #include <sqlite3.h>
@@ -92,64 +93,6 @@ bool execSql(sqlite3* db, const char* sql, std::string& error) {
     return true;
 }
 
-bool isMerchantAuthorized(const HttpRequestPtr& req) {
-    std::string auth = req->getHeader("Authorization");
-    const std::string prefix = "Bearer ";
-
-    if (auth.rfind(prefix, 0) != 0) {
-        return false;
-    }
-
-    std::string token = auth.substr(prefix.size());
-
-    if (token.empty()) {
-        return false;
-    }
-
-    sqlite3* db = nullptr;
-
-    if (!openDatabase(&db)) {
-        return false;
-    }
-
-    const char* sql =
-        "SELECT id "
-        "FROM merchant_sessions "
-        "WHERE token = ? "
-        "AND enabled = 1 "
-        "AND expires_at > datetime('now', 'localtime') "
-        "LIMIT 1;";
-
-    sqlite3_stmt* stmt = nullptr;
-    int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr);
-
-    if (rc != SQLITE_OK) {
-        sqlite3_close(db);
-        return false;
-    }
-
-    sqlite3_bind_text(stmt, 1, token.c_str(), -1, SQLITE_TRANSIENT);
-
-    rc = sqlite3_step(stmt);
-
-    bool authorized = (rc == SQLITE_ROW);
-
-    sqlite3_finalize(stmt);
-    sqlite3_close(db);
-
-    return authorized;
-}
-
-HttpResponsePtr makeUnauthorizedResponse() {
-    Json::Value result;
-    result["code"] = 1;
-    result["message"] = "unauthorized";
-    result["data"] = Json::objectValue;
-
-    auto resp = HttpResponse::newHttpJsonResponse(result);
-    resp->setStatusCode(k401Unauthorized);
-    return resp;
-}
 
 }  // namespace
 
@@ -723,10 +666,8 @@ void OrderController::updateOrderStatus(
     std::function<void(const HttpResponsePtr&)>&& callback,
     int orderId)
 {
-    if (!isMerchantAuthorized(req)) {
-        callback(makeUnauthorizedResponse());
-        return;
-    }
+    const auto actor = requireMerchant(req, callback);
+    if (!actor) return;
 
     auto json = req->getJsonObject();
 
@@ -739,6 +680,10 @@ void OrderController::updateOrderStatus(
     }
 
     std::string status = (*json)["status"].asString();
+    if (!actor.owner && status != "已接单" && status != "已完成") {
+        callback(makeJsonResponse(makeErrorResponse("此操作仅限店主"), k403Forbidden));
+        return;
+    }
 
     if (status != "待商家确认" &&
         status != "已接单" &&
@@ -813,25 +758,18 @@ void OrderController::updateOrderStatus(
     std::string currentStatus = getTextColumn(queryStmt, 0);
     sqlite3_finalize(queryStmt);
 
-    if (currentStatus == "已取消") {
+    const bool pending = currentStatus == "待商家确认";
+    const bool accepted = currentStatus == "已接单";
+    const bool awaitingPickup = currentStatus == "待自提";
+    const bool allowed =
+        (pending && (status == "已接单" || status == "已取消")) ||
+        (accepted && (status == "待自提" || status == "已完成" || status == "已取消")) ||
+        (awaitingPickup && (status == "已完成" || status == "已取消")) ||
+        (currentStatus == "已完成" && status == "已完成");
+    if (!allowed) {
         execSql(db, "ROLLBACK;", error);
         sqlite3_close(db);
-
-        callback(makeJsonResponse(
-            makeErrorResponse("order has already been cancelled"),
-            k400BadRequest
-        ));
-        return;
-    }
-
-    if (currentStatus == "已完成" && status != "已完成") {
-        execSql(db, "ROLLBACK;", error);
-        sqlite3_close(db);
-
-        callback(makeJsonResponse(
-            makeErrorResponse("completed order cannot be changed"),
-            k400BadRequest
-        ));
+        callback(makeJsonResponse(makeErrorResponse("当前订单状态无法执行此操作"), k400BadRequest));
         return;
     }
 
@@ -898,6 +836,14 @@ void OrderController::updateOrderStatus(
             makeErrorResponse("order not found"),
             k404NotFound
         ));
+        return;
+    }
+
+    if (currentStatus != status &&
+        !auditMerchantAction(db, actor, "order.status", orderId, currentStatus + " -> " + status)) {
+        execSql(db, "ROLLBACK;", error);
+        sqlite3_close(db);
+        callback(makeJsonResponse(makeErrorResponse("failed to audit order update"), k500InternalServerError));
         return;
     }
 
@@ -1104,10 +1050,7 @@ void OrderController::listMerchantOrders(
     const HttpRequestPtr& req,
     std::function<void(const HttpResponsePtr&)>&& callback)
 {
-    if (!isMerchantAuthorized(req)) {
-        callback(makeUnauthorizedResponse());
-        return;
-    }
+    if (!requireMerchant(req, callback)) return;
 
     sqlite3* db = nullptr;
 

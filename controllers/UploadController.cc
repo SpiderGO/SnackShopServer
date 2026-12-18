@@ -1,4 +1,5 @@
 #include "UploadController.h"
+#include "MerchantAccess.h"
 
 #include <sqlite3.h>
 
@@ -10,33 +11,6 @@
 #include <vector>
 
 namespace {
-
-bool openDatabase(sqlite3** db) {
-    const std::vector<std::string> paths = {
-        "../data/snackshop.db",
-        "data/snackshop.db"
-    };
-
-    for (const auto& path : paths) {
-        int rc = sqlite3_open_v2(
-            path.c_str(),
-            db,
-            SQLITE_OPEN_READWRITE,
-            nullptr
-        );
-
-        if (rc == SQLITE_OK) {
-            return true;
-        }
-
-        if (*db != nullptr) {
-            sqlite3_close(*db);
-            *db = nullptr;
-        }
-    }
-
-    return false;
-}
 
 Json::Value makeErrorResponse(const std::string& message) {
     Json::Value result;
@@ -55,64 +29,6 @@ HttpResponsePtr makeJsonResponse(
     return resp;
 }
 
-bool isMerchantAuthorized(const HttpRequestPtr& req) {
-    std::string auth = req->getHeader("Authorization");
-    const std::string prefix = "Bearer ";
-
-    if (auth.rfind(prefix, 0) != 0) {
-        return false;
-    }
-
-    std::string token = auth.substr(prefix.size());
-
-    if (token.empty()) {
-        return false;
-    }
-
-    sqlite3* db = nullptr;
-
-    if (!openDatabase(&db)) {
-        return false;
-    }
-
-    const char* sql =
-        "SELECT id "
-        "FROM merchant_sessions "
-        "WHERE token = ? "
-        "AND enabled = 1 "
-        "AND expires_at > datetime('now', 'localtime') "
-        "LIMIT 1;";
-
-    sqlite3_stmt* stmt = nullptr;
-    int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr);
-
-    if (rc != SQLITE_OK) {
-        sqlite3_close(db);
-        return false;
-    }
-
-    sqlite3_bind_text(stmt, 1, token.c_str(), -1, SQLITE_TRANSIENT);
-
-    rc = sqlite3_step(stmt);
-
-    bool authorized = (rc == SQLITE_ROW);
-
-    sqlite3_finalize(stmt);
-    sqlite3_close(db);
-
-    return authorized;
-}
-
-HttpResponsePtr makeUnauthorizedResponse() {
-    Json::Value result;
-    result["code"] = 1;
-    result["message"] = "unauthorized";
-    result["data"] = Json::objectValue;
-
-    auto resp = HttpResponse::newHttpJsonResponse(result);
-    resp->setStatusCode(k401Unauthorized);
-    return resp;
-}
 
 std::string getFileExtension(const std::string& filename) {
     auto pos = filename.find_last_of('.');
@@ -159,10 +75,7 @@ void UploadController::uploadProductImage(
     const HttpRequestPtr& req,
     std::function<void(const HttpResponsePtr&)>&& callback)
 {
-    if (!isMerchantAuthorized(req)) {
-        callback(makeUnauthorizedResponse());
-        return;
-    }
+    if (!requireMerchant(req, callback, true)) return;
 
     MultiPartParser parser;
     int parseResult = parser.parse(req);
