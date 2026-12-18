@@ -3,7 +3,12 @@
 #include "CustomerAuthController.h"
 
 #include <sqlite3.h>
+#include <openssl/sha.h>
 
+#include <algorithm>
+#include <limits>
+#include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -36,6 +41,7 @@ bool openDatabase(sqlite3** db) {
         );
 
         if (rc == SQLITE_OK) {
+            sqlite3_busy_timeout(*db, 2000);
             return true;
         }
 
@@ -93,6 +99,101 @@ bool execSql(sqlite3* db, const char* sql, std::string& error) {
     return true;
 }
 
+bool validRequestId(const Json::Value& value) {
+    if (!value.isString()) return false;
+    const auto id = value.asString();
+    return !id.empty() && id.size() <= 80 && std::all_of(id.begin(), id.end(), [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+            (c >= 'A' && c <= 'Z') || c == '-' || c == '_';
+    });
+}
+
+Json::Value orderResult(Json::Int64 id, const std::string& name, const std::string& phone,
+                        const std::string& remark, double amount, const std::string& pickupType,
+                        const std::string& status) {
+    Json::Value result;
+    result["code"] = 0;
+    result["message"] = "success";
+    auto& data = result["data"];
+    data["id"] = id;
+    data["customerName"] = name;
+    data["customerPhone"] = phone;
+    data["remark"] = remark;
+    data["totalAmount"] = amount;
+    data["pickupType"] = pickupType;
+    data["status"] = status;
+    return result;
+}
+
+std::string orderPayloadHash(const std::string& name, const std::string& phone,
+                             const std::string& remark, const std::string& pickupType,
+                             const std::map<int, int>& quantities) {
+    Json::Value payload(Json::arrayValue);
+    payload.append(name);
+    payload.append(phone);
+    payload.append(remark);
+    payload.append(pickupType);
+    for (const auto& [variantId, quantity] : quantities) {
+        payload.append(variantId);
+        payload.append(quantity);
+    }
+    Json::StreamWriterBuilder writer;
+    writer["indentation"] = "";
+    const auto encoded = Json::writeString(writer, payload);
+    unsigned char bytes[SHA256_DIGEST_LENGTH];
+    SHA256(reinterpret_cast<const unsigned char*>(encoded.data()), encoded.size(), bytes);
+    constexpr char digits[] = "0123456789abcdef";
+    std::string hash;
+    hash.reserve(sizeof bytes * 2);
+    for (const auto byte : bytes) {
+        hash += digits[byte >> 4];
+        hash += digits[byte & 15];
+    }
+    return hash;
+}
+
+HttpResponsePtr replayOrder(sqlite3* db, const std::string& customerId,
+                            const std::string& requestId, const std::string& hash) {
+    sqlite3_stmt* raw = nullptr;
+    const auto prepared = sqlite3_prepare_v2(db,
+        "SELECT s.payload_hash, o.id, o.customer_name, o.customer_phone, o.remark, "
+        "o.total_amount, o.pickup_type, o.status FROM order_submissions s "
+        "JOIN orders o ON o.id=s.order_id AND o.customer_id=s.customer_id "
+        "WHERE s.customer_id=? AND s.request_id=?;", -1, &raw, nullptr);
+    const std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> stmt(raw, sqlite3_finalize);
+    if (prepared != SQLITE_OK) {
+        return makeJsonResponse(makeErrorResponse("下单服务暂不可用"), k503ServiceUnavailable);
+    }
+    sqlite3_bind_text(raw, 1, customerId.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(raw, 2, requestId.c_str(), -1, SQLITE_TRANSIENT);
+    const int rc = sqlite3_step(raw);
+    if (rc == SQLITE_DONE) return nullptr;
+    if (rc != SQLITE_ROW) {
+        return makeJsonResponse(makeErrorResponse("下单服务暂不可用"), k503ServiceUnavailable);
+    }
+    if (getTextColumn(raw, 0) != hash) {
+        return makeJsonResponse(makeErrorResponse("提交编号已用于不同的订单，请先查看我的订单"),
+                                k409Conflict);
+    }
+    return makeJsonResponse(orderResult(sqlite3_column_int64(raw, 1),
+        getTextColumn(raw, 2), getTextColumn(raw, 3), getTextColumn(raw, 4),
+        sqlite3_column_double(raw, 5), getTextColumn(raw, 6), getTextColumn(raw, 7)));
+}
+
+bool recordOrderSubmission(sqlite3* db, const std::string& customerId, const std::string& requestId,
+                           const std::string& hash, sqlite3_int64 orderId) {
+    sqlite3_stmt* raw = nullptr;
+    const auto prepared = sqlite3_prepare_v2(db,
+        "INSERT INTO order_submissions(customer_id,request_id,payload_hash,order_id) VALUES (?,?,?,?);",
+        -1, &raw, nullptr);
+    const std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> stmt(raw, sqlite3_finalize);
+    if (prepared != SQLITE_OK) return false;
+    sqlite3_bind_text(raw, 1, customerId.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(raw, 2, requestId.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(raw, 3, hash.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(raw, 4, orderId);
+    return sqlite3_step(raw) == SQLITE_DONE;
+}
 
 }  // namespace
 
@@ -170,7 +271,7 @@ void OrderController::createOrder(
     }
     auto json = req->getJsonObject();
 
-    if (!json || !json->isMember("items") || !(*json)["items"].isArray()) {
+    if (!json || !json->isObject() || !(*json)["items"].isArray()) {
         callback(makeJsonResponse(
             makeErrorResponse("invalid request body"),
             k400BadRequest
@@ -180,12 +281,28 @@ void OrderController::createOrder(
 
     const Json::Value& items = (*json)["items"];
 
-    if (items.empty()) {
+    if (items.empty() || items.size() > 100 || !validRequestId((*json)["requestId"])) {
         callback(makeJsonResponse(
-            makeErrorResponse("order items cannot be empty"),
+            makeErrorResponse("商品清单或提交编号无效，请检查购物车并更新小程序"),
             k400BadRequest
         ));
         return;
+    }
+    const auto requestId = (*json)["requestId"].asString();
+    std::map<int, int> quantities;
+    for (const auto& item : items) {
+        if (!item.isObject() || !item["variantId"].isInt() || !item["quantity"].isInt() ||
+            item["variantId"].asInt() <= 0 || item["quantity"].asInt() <= 0) {
+            callback(makeJsonResponse(makeErrorResponse("无效的商品规格或数量"), k400BadRequest));
+            return;
+        }
+        auto& total = quantities[item["variantId"].asInt()];
+        const int quantity = item["quantity"].asInt();
+        if (quantity > std::numeric_limits<int>::max() - total) {
+            callback(makeJsonResponse(makeErrorResponse("商品数量超出范围"), k400BadRequest));
+            return;
+        }
+        total += quantity;
     }
 
     if (!json->isMember("customerName") || !(*json)["customerName"].isString()) {
@@ -243,13 +360,19 @@ void OrderController::createOrder(
         return;
     }
 
+    const auto hash = orderPayloadHash(customerName, customerPhone, remark, pickupType, quantities);
     std::string error;
-    if (!execSql(db, "BEGIN TRANSACTION;", error)) {
+    if (!execSql(db, "BEGIN IMMEDIATE;", error)) {
         sqlite3_close(db);
         callback(makeJsonResponse(
-            makeErrorResponse("failed to begin transaction: " + error),
-            k500InternalServerError
+            makeErrorResponse("门店正在处理其他订单，请稍后重试"),
+            k503ServiceUnavailable
         ));
+        return;
+    }
+    if (const auto previous = replayOrder(db, customerId, requestId, hash)) {
+        sqlite3_close(db);
+        callback(previous);
         return;
     }
 
@@ -278,27 +401,7 @@ void OrderController::createOrder(
     std::vector<OrderItemSnapshot> snapshots;
     double totalAmount = 0.0;
 
-    for (const auto& item : items) {
-        int variantId = 0;
-
-        if (item.isMember("variantId")) {
-            variantId = item["variantId"].asInt();
-        }
-
-        int quantity = item.isMember("quantity") ? item["quantity"].asInt() : 0;
-
-        if (variantId <= 0 || quantity <= 0) {
-            sqlite3_finalize(queryStmt);
-            execSql(db, "ROLLBACK;", error);
-            sqlite3_close(db);
-
-            callback(makeJsonResponse(
-                makeErrorResponse("invalid variant id or quantity"),
-                k400BadRequest
-            ));
-            return;
-        }
-
+    for (const auto& [variantId, quantity] : quantities) {
         sqlite3_reset(queryStmt);
         sqlite3_clear_bindings(queryStmt);
         sqlite3_bind_int(queryStmt, 1, variantId);
@@ -511,6 +614,13 @@ void OrderController::createOrder(
     sqlite3_finalize(insertItemStmt);
     sqlite3_finalize(updateStockStmt);
 
+    if (!recordOrderSubmission(db, customerId, requestId, hash, orderId)) {
+        execSql(db, "ROLLBACK;", error);
+        sqlite3_close(db);
+        callback(makeJsonResponse(makeErrorResponse("下单服务暂不可用"), k503ServiceUnavailable));
+        return;
+    }
+
     if (!execSql(db, "COMMIT;", error)) {
         execSql(db, "ROLLBACK;", error);
         sqlite3_close(db);
@@ -524,21 +634,8 @@ void OrderController::createOrder(
 
     sqlite3_close(db);
 
-    Json::Value data;
-    data["id"] = static_cast<Json::Int64>(orderId);
-    data["customerName"] = customerName;
-    data["customerPhone"] = customerPhone;
-    data["remark"] = remark;
-    data["totalAmount"] = totalAmount;
-    data["status"] = "待商家确认";
-    data["pickupType"] = pickupType;
-
-    Json::Value result;
-    result["code"] = 0;
-    result["message"] = "success";
-    result["data"] = data;
-
-    callback(makeJsonResponse(result));
+    callback(makeJsonResponse(orderResult(orderId, customerName, customerPhone, remark,
+                                          totalAmount, pickupType, "待商家确认")));
 }
 
 void OrderController::listOrders(
@@ -708,12 +805,12 @@ void OrderController::updateOrderStatus(
     }
 
     std::string error;
-    if (!execSql(db, "BEGIN TRANSACTION;", error)) {
+    if (!execSql(db, "BEGIN IMMEDIATE;", error)) {
         sqlite3_close(db);
 
         callback(makeJsonResponse(
-            makeErrorResponse("failed to begin transaction: " + error),
-            k500InternalServerError
+            makeErrorResponse("门店正在处理其他订单，请稍后重试"),
+            k503ServiceUnavailable
         ));
         return;
     }
@@ -893,12 +990,12 @@ void OrderController::cancelOrder(
     }
 
     std::string error;
-    if (!execSql(db, "BEGIN TRANSACTION;", error)) {
+    if (!execSql(db, "BEGIN IMMEDIATE;", error)) {
         sqlite3_close(db);
 
         callback(makeJsonResponse(
-            makeErrorResponse("failed to begin transaction: " + error),
-            k500InternalServerError
+            makeErrorResponse("门店正在处理其他订单，请稍后重试"),
+            k503ServiceUnavailable
         ));
         return;
     }

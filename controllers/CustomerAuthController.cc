@@ -23,6 +23,7 @@ Database openSessionDatabase() {
         const int rc = sqlite3_open_v2(path, &raw, SQLITE_OPEN_READWRITE, nullptr);
         Database db(raw, sqlite3_close);
         if (rc == SQLITE_OK) {
+            sqlite3_busy_timeout(db.get(), 2000);
             return db;
         }
     }
